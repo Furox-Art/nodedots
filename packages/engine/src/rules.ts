@@ -313,6 +313,40 @@ export function exportBreakageRule(
 ): RuleResult {
   const findings: Finding[] = [];
   const unknown: UnknownItem[] = [];
+
+  // Star re-export edges (barrel -> modules it re-exports), resolved once.
+  const starTargets = new Map<string, (string | null)[]>();
+  for (const [filePath, file] of ctx.head) {
+    if (file.starReexports.length > 0) {
+      starTargets.set(filePath, file.starReexports.map((re) => resolve(filePath, re.specifier)));
+    }
+  }
+  // Modules reachable from `start` through star barrels, cycle-safe; an
+  // edge that resolves nowhere marks the barrel unresolved.
+  const closures = new Map<string, { modules: Set<string>; unresolved: boolean }>();
+  const closureOf = (start: string): { modules: Set<string>; unresolved: boolean } => {
+    let closure = closures.get(start);
+    if (closure) return closure;
+    const modules = new Set<string>();
+    let unresolved = false;
+    const seen = new Set([start]);
+    const stack = [start];
+    while (stack.length > 0) {
+      const current = stack.pop() as string;
+      for (const target of starTargets.get(current) ?? []) {
+        if (target === null) {
+          unresolved = true;
+        } else if (!seen.has(target)) {
+          seen.add(target);
+          modules.add(target);
+          stack.push(target);
+        }
+      }
+    }
+    closure = { modules, unresolved };
+    closures.set(start, closure);
+    return closure;
+  };
   for (const change of ctx.changes) {
     const baseFile = ctx.base.get(change.path);
     if (!baseFile || baseFile.exports.length === 0) continue;
@@ -327,11 +361,31 @@ export function exportBreakageRule(
     for (const [importerPath, importer] of ctx.head) {
       if (importerPath === change.path) continue;
       for (const named of importer.namedImports) {
-        if (resolve(importerPath, named.specifier) !== change.path) continue;
+        const resolved = resolve(importerPath, named.specifier);
+        let viaBarrel: Set<string> | null = null;
+        let barrelUnresolved = false;
+        if (resolved !== change.path && resolved) {
+          const closure = closureOf(resolved);
+          if (closure.modules.has(change.path)) viaBarrel = closure.modules;
+          else if (closure.unresolved) barrelUnresolved = true;
+        }
+        if (resolved !== change.path && !viaBarrel) {
+          if (barrelUnresolved) inconclusive.push({ path: importerPath, line: named.line });
+          continue;
+        }
         if (named.names.includes("*") || named.names.length === 0) {
           inconclusive.push({ path: importerPath, line: named.line });
         } else {
-          const hit = named.names.filter((name) => removed.includes(name));
+          const hit = named.names.filter(
+            (name) =>
+              removed.includes(name) &&
+              !(viaBarrel &&
+                [...viaBarrel].some(
+                  (other) =>
+                    other !== change.path &&
+                    (ctx.head.get(other)?.exports ?? []).some((exp) => importName(exp) === name),
+                )),
+          );
           if (hit.length > 0) conclusive.push({ path: importerPath, line: named.line, names: hit });
         }
       }
