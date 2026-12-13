@@ -310,15 +310,20 @@ export function testCoverageRule(ctx: RuleContext): RuleResult {
 export function exportBreakageRule(
   ctx: RuleContext,
   resolve: (from: string, specifier: string) => string | null,
+  isLocal: (from: string, specifier: string) => boolean = (_from, specifier) =>
+    specifier.startsWith("."),
 ): RuleResult {
   const findings: Finding[] = [];
   const unknown: UnknownItem[] = [];
 
   // Star re-export edges (barrel -> modules it re-exports), resolved once.
-  const starTargets = new Map<string, (string | null)[]>();
+  const starTargets = new Map<string, { specifier: string; resolved: string | null }[]>();
   for (const [filePath, file] of ctx.head) {
     if (file.starReexports.length > 0) {
-      starTargets.set(filePath, file.starReexports.map((re) => resolve(filePath, re.specifier)));
+      starTargets.set(
+        filePath,
+        file.starReexports.map((re) => ({ specifier: re.specifier, resolved: resolve(filePath, re.specifier) })),
+      );
     }
   }
   // Modules reachable from `start` through star barrels, cycle-safe; an
@@ -333,9 +338,11 @@ export function exportBreakageRule(
     const stack = [start];
     while (stack.length > 0) {
       const current = stack.pop() as string;
-      for (const target of starTargets.get(current) ?? []) {
+      for (const { specifier, resolved: target } of starTargets.get(current) ?? []) {
         if (target === null) {
-          unresolved = true;
+          // A package re-export ("zod", "@prisma/client") cannot name a repo
+          // file, so it never makes a barrel unresolved; only local ones do.
+          if (isLocal(current, specifier)) unresolved = true;
         } else if (!seen.has(target)) {
           seen.add(target);
           modules.add(target);
@@ -370,7 +377,9 @@ export function exportBreakageRule(
           else if (closure.unresolved) barrelUnresolved = true;
         }
         if (resolved !== change.path && !viaBarrel) {
-          if (barrelUnresolved) inconclusive.push({ path: importerPath, line: named.line });
+          const importsRemoved =
+            named.names.includes("*") || named.names.some((name) => removed.includes(name));
+          if (barrelUnresolved && importsRemoved) inconclusive.push({ path: importerPath, line: named.line });
           continue;
         }
         if (named.names.includes("*") || named.names.length === 0) {
@@ -380,7 +389,9 @@ export function exportBreakageRule(
             (name) =>
               removed.includes(name) &&
               !(viaBarrel &&
-                [...viaBarrel].some(
+                // The barrel's own exports (explicit re-exports, own declarations) and
+                // every other module behind it still provide the name.
+                [resolved as string, ...viaBarrel].some(
                   (other) =>
                     other !== change.path &&
                     (ctx.head.get(other)?.exports ?? []).some((exp) => importName(exp) === name),

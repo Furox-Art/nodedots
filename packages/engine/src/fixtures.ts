@@ -230,8 +230,8 @@ export function exportBarrelStillProvided(): AnalysisInput {
       },
       {
         path: "lib/index.ts",
-        base: 'export * from "./a";\nexport * from "./b";\nexport * from "./cycle";\n',
-        head: 'export * from "./a";\nexport * from "./b";\nexport * from "./cycle";\n',
+        base: 'export * from "./a";\nexport { two } from "./b";\nexport * from "./cycle";\n',
+        head: 'export * from "./a";\nexport { two } from "./b";\nexport * from "./cycle";\n',
       },
       {
         path: "lib/cycle.ts",
